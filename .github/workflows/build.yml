@@ -1,0 +1,290 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: '17' }
+      - uses: gradle/actions/setup-gradle@v4
+        with: { gradle-version: '8.7' }
+      - name: Create the Android project
+        run: |
+          mkdir -p app/src/main/java/com/example/glass app/src/main/assets
+          cp index.html app/src/main/assets/
+          cat > settings.gradle <<'X'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          X
+          cat > app/build.gradle <<'X'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.example.glass'
+            compileSdk 34
+            defaultConfig { applicationId 'com.example.glass'; minSdk 26; targetSdk 34; versionCode 1; versionName '1.0' }
+          }
+          X
+          cat > app/src/main/AndroidManifest.xml <<'X'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <queries><intent>
+              <action android:name="android.intent.action.MAIN"/>
+              <category android:name="android.intent.category.LAUNCHER"/>
+            </intent>
+              <intent><action android:name="org.adw.launcher.THEMES"/></intent>
+              <intent><action android:name="com.novalauncher.THEME"/></intent>
+            </queries>
+            <application android:label="Liquid Glass" android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.HOME"/>
+                  <category android:name="android.intent.category.DEFAULT"/>
+                </intent-filter>
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+            </application>
+          </manifest>
+          X
+          cat > app/src/main/java/com/example/glass/MainActivity.java <<'X'
+          package com.example.glass;
+          import android.app.Activity;
+          import android.app.AlertDialog;
+          import android.appwidget.*;
+          import android.widget.*;
+          import android.view.Gravity;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.graphics.*;
+          import android.graphics.drawable.Drawable;
+          import android.graphics.drawable.AdaptiveIconDrawable;
+          import android.content.res.Resources;
+          import org.xmlpull.v1.XmlPullParser;
+          import android.os.Bundle;
+          import android.util.Base64;
+          import android.webkit.*;
+          import java.io.ByteArrayOutputStream;
+          import java.util.*;
+          import org.json.*;
+          public class MainActivity extends Activity {
+            WebView w;
+            ValueCallback<android.net.Uri[]> picked;
+            @Override protected void onActivityResult(int req, int res, Intent data) {
+              if (req == 2 || req == 3) {
+                if (pending == -1) return;
+                if (res != RESULT_OK) { host.deleteAppWidgetId(pending); pending = -1; }
+                else if (req == 2) configure();
+                else finishAdd();
+                return;
+              }
+              if (req != 1 || picked == null) return;
+              picked.onReceiveValue(WebChromeClient.FileChooserParams.parseResult(res, data));
+              picked = null;
+            }
+            @Override protected void onCreate(Bundle b) {
+              super.onCreate(b);
+              w = new WebView(this);
+              w.getSettings().setJavaScriptEnabled(true);
+              w.getSettings().setDomStorageEnabled(true);
+              w.addJavascriptInterface(this, "Android");
+              w.setWebChromeClient(new WebChromeClient() {
+                @Override public boolean onShowFileChooser(WebView v, ValueCallback<android.net.Uri[]> cb, FileChooserParams p) {
+                  if (picked != null) picked.onReceiveValue(null);
+                  picked = cb;
+                  try { startActivityForResult(p.createIntent(), 1); }
+                  catch (ActivityNotFoundException e) { picked = null; return false; }
+                  return true;
+                }
+              });
+              w.loadUrl("file:///android_asset/index.html");
+              FrameLayout root = new FrameLayout(this);
+              root.addView(w);
+              box = new LinearLayout(this);
+              box.setOrientation(LinearLayout.VERTICAL);
+              area = new ScrollView(this);
+              area.addView(box);
+              area.setVisibility(android.view.View.GONE);
+              FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(-1, dp(200), Gravity.TOP);
+              lp.setMargins(dp(16), dp(32), dp(16), 0);
+              root.addView(area, lp);
+              setContentView(root);
+              mgr = AppWidgetManager.getInstance(this);
+              host = new AppWidgetHost(this, 1);
+              for (int id : host.getAppWidgetIds()) show(id);
+            }
+            @Override protected void onRestart() { super.onRestart(); w.evaluateJavascript("load()", null); }
+            @Override public void onBackPressed() { w.evaluateJavascript("home()", null); }
+            @Override protected void onNewIntent(Intent i) { super.onNewIntent(i); w.evaluateJavascript("home()", null); }
+            @JavascriptInterface public void say(String t) { runOnUiThread(() -> android.widget.Toast.makeText(this, t, android.widget.Toast.LENGTH_SHORT).show()); }
+            @JavascriptInterface public String list() throws Exception {
+              PackageManager pm = getPackageManager();
+              Intent i = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+              List<ResolveInfo> apps = pm.queryIntentActivities(i, 0);
+              Collections.sort(apps, new ResolveInfo.DisplayNameComparator(pm));
+              JSONArray out = new JSONArray();
+              String pack = getPreferences(0).getString("pack", "");
+              Map<String, String> icons = readPack(pack);
+              for (ResolveInfo r : apps) {
+                Drawable d = r.loadIcon(pm);
+                Drawable themed = themedIcon(pack, icons.get("ComponentInfo{" + r.activityInfo.packageName + "/" + r.activityInfo.name + "}"));
+                Bitmap bm = Bitmap.createBitmap(160, 160, Bitmap.Config.ARGB_8888);
+                Canvas c = new Canvas(bm);
+                if (themed == null && d instanceof AdaptiveIconDrawable) {
+                  AdaptiveIconDrawable ad = (AdaptiveIconDrawable) d;
+                  for (Drawable layer : new Drawable[]{ad.getBackground(), ad.getForeground()}) {
+                    if (layer != null) { layer.setBounds(-40, -40, 200, 200); layer.draw(c); }
+                  }
+                } else {
+                  if (themed != null) d = themed;
+                  d.setBounds(0, 0, 160, 160);
+                  d.draw(c);
+                }
+                ByteArrayOutputStream o = new ByteArrayOutputStream();
+                bm.compress(Bitmap.CompressFormat.PNG, 100, o);
+                out.put(new JSONObject().put("name", r.loadLabel(pm).toString()).put("cat", r.activityInfo.applicationInfo.category)
+                  .put("pkg", r.activityInfo.packageName).put("cls", r.activityInfo.name)
+                  .put("icon", Base64.encodeToString(o.toByteArray(), Base64.NO_WRAP)));
+              }
+              return out.toString();
+            }
+            AppWidgetHost host;
+            AppWidgetManager mgr;
+            LinearLayout box;
+            ScrollView area;
+            int pending = -1;
+            int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+            @Override protected void onStart() { super.onStart(); host.startListening(); }
+            @Override protected void onStop() { super.onStop(); host.stopListening(); }
+            void show(int id) {
+              AppWidgetProviderInfo info = mgr.getAppWidgetInfo(id);
+              if (info == null) { host.deleteAppWidgetId(id); return; }
+              AppWidgetHostView v = host.createView(this, id, info);
+              v.setAppWidget(id, info);
+              v.setTag(id);
+              int width = Math.round(getResources().getDisplayMetrics().widthPixels / getResources().getDisplayMetrics().density) - 32;
+              v.updateAppWidgetSize(null, width, 190, width, 190);
+              box.addView(v, new LinearLayout.LayoutParams(-1, dp(190)));
+            }
+            void tell() { w.evaluateJavascript("widgets(" + (box.getChildCount() > 0) + ")", null); }
+            void configure() {
+              AppWidgetProviderInfo info = mgr.getAppWidgetInfo(pending);
+              if (info != null && info.configure != null) {
+                try { host.startAppWidgetConfigureActivityForResult(this, pending, 0, 3, null); return; }
+                catch (Exception e) { say("Could not open widget settings"); }
+              }
+              finishAdd();
+            }
+            void finishAdd() { show(pending); pending = -1; tell(); }
+            @JavascriptInterface public void ready() { runOnUiThread(() -> tell()); }
+            @JavascriptInterface public void showWidgets(boolean on) {
+              runOnUiThread(() -> area.setVisibility(on ? android.view.View.VISIBLE : android.view.View.GONE));
+            }
+            @JavascriptInterface public void addWidget() {
+              runOnUiThread(() -> {
+                List<AppWidgetProviderInfo> all = mgr.getInstalledProviders();
+                String[] names = new String[all.size()];
+                for (int n = 0; n < names.length; n++) names[n] = all.get(n).loadLabel(getPackageManager());
+                new AlertDialog.Builder(this).setTitle("Add widget").setItems(names, (d, n) -> {
+                  AppWidgetProviderInfo info = all.get(n);
+                  pending = host.allocateAppWidgetId();
+                  if (mgr.bindAppWidgetIdIfAllowed(pending, info.getProfile(), info.provider, null)) configure();
+                  else startActivityForResult(new Intent(AppWidgetManager.ACTION_APPWIDGET_BIND)
+                    .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, pending)
+                    .putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, info.provider)
+                    .putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER_PROFILE, info.getProfile()), 2);
+                }).show();
+              });
+            }
+            @JavascriptInterface public void removeWidget() {
+              runOnUiThread(() -> {
+                String[] names = new String[box.getChildCount()];
+                if (names.length == 0) { say("No widgets yet"); return; }
+                for (int n = 0; n < names.length; n++) {
+                  AppWidgetProviderInfo info = mgr.getAppWidgetInfo((Integer) box.getChildAt(n).getTag());
+                  names[n] = info == null ? "Widget" : info.loadLabel(getPackageManager());
+                }
+                new AlertDialog.Builder(this).setTitle("Remove widget").setItems(names, (d, n) -> {
+                  host.deleteAppWidgetId((Integer) box.getChildAt(n).getTag());
+                  box.removeViewAt(n);
+                  tell();
+                }).show();
+              });
+            }
+            @JavascriptInterface public boolean hasPack() { return !getPreferences(0).getString("pack", "").isEmpty(); }
+            @JavascriptInterface public void place(int x, int y, int width, int height) {
+              runOnUiThread(() -> {
+                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(width), dp(height), Gravity.TOP | Gravity.LEFT);
+                lp.setMargins(dp(x), dp(y), 0, 0);
+                area.setLayoutParams(lp);
+                for (int n = 0; n < box.getChildCount(); n++) {
+                  AppWidgetHostView v = (AppWidgetHostView) box.getChildAt(n);
+                  if (v.getLayoutParams().height != dp(height)) {
+                    v.setLayoutParams(new LinearLayout.LayoutParams(-1, dp(height)));
+                    v.updateAppWidgetSize(null, width, height, width, height);
+                  }
+                }
+              });
+            }
+            @JavascriptInterface public void choosePack() {
+              runOnUiThread(() -> {
+                PackageManager pm = getPackageManager();
+                Map<String, String> found = new LinkedHashMap<>();
+                found.put("", "System icons");
+                for (String action : new String[]{"org.adw.launcher.THEMES", "com.novalauncher.THEME"}) {
+                  for (ResolveInfo r : pm.queryIntentActivities(new Intent(action), 0)) {
+                    found.put(r.activityInfo.packageName, r.activityInfo.applicationInfo.loadLabel(pm).toString());
+                  }
+                }
+                if (found.size() == 1) say("No icon packs installed. Get one from the Play Store first.");
+                List<String> ids = new ArrayList<>(found.keySet());
+                new AlertDialog.Builder(this).setTitle("Icon pack").setItems(found.values().toArray(new String[0]), (d, n) -> {
+                  getPreferences(0).edit().putString("pack", ids.get(n)).apply();
+                  w.evaluateJavascript("look();load()", null);
+                }).show();
+              });
+            }
+            Map<String, String> readPack(String pack) {
+              Map<String, String> map = new HashMap<>();
+              if (pack.isEmpty()) return map;
+              try {
+                Resources res = getPackageManager().getResourcesForApplication(pack);
+                int id = res.getIdentifier("appfilter", "xml", pack);
+                XmlPullParser p;
+                if (id != 0) p = res.getXml(id);
+                else {
+                  p = android.util.Xml.newPullParser();
+                  p.setInput(res.getAssets().open("appfilter.xml"), "UTF-8");
+                }
+                for (int e = p.next(); e != XmlPullParser.END_DOCUMENT; e = p.next()) {
+                  if (e == XmlPullParser.START_TAG && p.getName().equals("item")) {
+                    map.put(p.getAttributeValue(null, "component"), p.getAttributeValue(null, "drawable"));
+                  }
+                }
+              } catch (Exception e) { say("Could not read that icon pack"); }
+              return map;
+            }
+            Drawable themedIcon(String pack, String name) {
+              if (name == null) return null;
+              try {
+                Resources res = getPackageManager().getResourcesForApplication(pack);
+                int id = res.getIdentifier(name, "drawable", pack);
+                return id == 0 ? null : res.getDrawable(id, null);
+              } catch (Exception e) { return null; }
+            }
+            @JavascriptInterface public void camera() {
+              try { startActivity(new Intent("android.media.action.STILL_IMAGE_CAMERA").addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
+              catch (ActivityNotFoundException e) { say("No camera app found"); }
+            }
+            @JavascriptInterface public void open(String pkg, String cls) {
+              startActivity(new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                .setClassName(pkg, cls).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            }
+          }
+          X
+      - run: gradle assembleDebug
+      - uses: actions/upload-artifact@v4
+        with: { name: liquid-glass-apk, path: app/build/outputs/apk/debug/app-debug.apk }
